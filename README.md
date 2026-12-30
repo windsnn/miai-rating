@@ -8,6 +8,15 @@
 
 - [安装 miai-rating.user.js](https://raw.githubusercontent.com/windsnn/miai-rating/main/miai-rating.user.js)
 
+## 界面预览
+
+<p>
+  <img src="https://raw.githubusercontent.com/windsnn/miai-rating/main/screenshots/current-analysis.png" alt="本局分析" width="420" />
+</p>
+<p>
+  <img src="https://raw.githubusercontent.com/windsnn/miai-rating/main/screenshots/multi-game-stats.png" alt="多局统计" width="420" />
+</p>
+
 ## 功能
 
 ### 单局分析
@@ -27,4 +36,4 @@
 
 ## License
 
-[MIT](./LICENSE)
+[MIT](https://github.com/windsnn/miai-rating/blob/main/LICENSE)
