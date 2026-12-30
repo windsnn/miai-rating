@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Miai Riichi 复盘分析增强
 // @namespace    https://github.com/windsnn/miai-rating
-// @version      1.0.1
+// @version      1.0.2
 // @description  为 riichi.miai.moe 提供基于期望 pt 损失（EV Loss）的复盘分析：单局失分分级、失分排序与局面跳转、打牌/副露分项统计、多局长期统计，附 NAGA 与 Mortal 风格参考评分
 // @author       Plana
 // @license      MIT
@@ -22,6 +22,7 @@
   const BASE_PT_SPAN = 75;
   const MAX_HISTORY = 2000;
   const MAX_REVIEW_CACHE = 24;
+  const MAX_MARK_REVIEWS = 120;
   const HISTORY_PAGE_SIZE = 80;
 
   const KEYS = {
@@ -29,6 +30,7 @@
     prefs: 'miai_ev_history_prefs_v1',
     fabPos: 'miai_ev_fab_pos_v1',
     panelPos: 'miai_ev_panel_pos_v1',
+    reviewMarks: 'miai_ev_review_marks_v1',
   };
 
   const WIND_ZH = { E: '东', S: '南', W: '西', N: '北' };
@@ -117,10 +119,71 @@
     writeJSON(KEYS.prefs, { ...historyBotPrefs });
   }
 
+  function loadReviewMarks() {
+    const raw = readJSON(KEYS.reviewMarks, []);
+    const map = new Map();
+    if (!Array.isArray(raw)) return map;
+    for (const item of raw) {
+      if (!item || typeof item !== 'object' || typeof item.id !== 'string' || !SAFE_ID_RE.test(item.id)) continue;
+      const lastAt = Number.isInteger(item.lastAt) && item.lastAt >= 0 ? item.lastAt : null;
+      const visited = new Set();
+      if (Array.isArray(item.visited)) {
+        for (const v of item.visited) {
+          if (Number.isInteger(v) && v >= 0) visited.add(v);
+        }
+      }
+      if (lastAt !== null) visited.add(lastAt);
+      if (lastAt === null && visited.size === 0) continue;
+      map.set(item.id, {
+        lastAt,
+        visited,
+        updatedAt: numOrNull(item.updatedAt, 0) ?? 0,
+      });
+    }
+    return map;
+  }
+
+  function saveReviewMarks() {
+    const list = Array.from(reviewMarks.entries())
+      .map(([id, rec]) => ({
+        id,
+        lastAt: rec.lastAt,
+        visited: Array.from(rec.visited),
+        updatedAt: rec.updatedAt,
+      }))
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, MAX_MARK_REVIEWS);
+    if (reviewMarks.size > MAX_MARK_REVIEWS) {
+      const keepIds = new Set(list.map((x) => x.id));
+      for (const id of reviewMarks.keys()) {
+        if (!keepIds.has(id)) reviewMarks.delete(id);
+      }
+    }
+    writeJSON(KEYS.reviewMarks, list);
+  }
+
+  function getReviewMark(reviewId) {
+    return reviewId ? reviewMarks.get(reviewId) || null : null;
+  }
+
+  function markMistakeVisited(reviewId, at) {
+    if (!reviewId || !Number.isInteger(at) || at < 0) return;
+    let rec = reviewMarks.get(reviewId);
+    if (!rec) {
+      rec = { lastAt: null, visited: new Set(), updatedAt: 0 };
+      reviewMarks.set(reviewId, rec);
+    }
+    rec.lastAt = at;
+    rec.visited.add(at);
+    rec.updatedAt = Date.now();
+    saveReviewMarks();
+  }
+
   // ========== 全局状态 ==========
   const reviewCache = new Map();
   const pendingFetchCounts = new Map();
   const historyBotPrefs = loadHistoryBotPrefs();
+  const reviewMarks = loadReviewMarks();
   let nativeFetch = null;
   let routeFallbackTimer = null;
   let uiRoot = null;
@@ -148,6 +211,7 @@
     panelPos: loadSavedPos(KEYS.panelPos),
     suppressFabClickUntil: 0,
     lastFabCenter: null,
+    savedBodyScroll: null,
   };
 
   // ========== 1. 复盘数据捕获与缓存 ==========
@@ -257,7 +321,7 @@
     return Boolean(data && data.status === 'done' && data.review && Array.isArray(data.review.decisions));
   }
 
-  function onReviewCaptured(id, payload) {
+  function ingestReview(id, payload, opts = {}) {
     const gameKey = computeGameKey(payload.review);
     const entry = {
       id,
@@ -269,16 +333,51 @@
     };
     cacheReviewEntry(entry);
 
-    const routeId = getRouteReviewId();
-    if (routeId) {
-      const routeEntry = reviewCache.get(routeId);
-      const selected = reviewCache.get(state.selectedReviewId);
-      if (id === routeId) state.selectedReviewId = id;
-      else if (routeEntry && (!selected || !isSameGameEntry(selected, routeEntry))) state.selectedReviewId = routeId;
+    if (!opts.keepSelection) {
+      const routeId = getRouteReviewId();
+      if (routeId) {
+        const routeEntry = reviewCache.get(routeId);
+        const selected = reviewCache.get(state.selectedReviewId);
+        if (id === routeId && (!selected || !isSameGameEntry(selected, entry))) state.selectedReviewId = id;
+        else if (routeEntry && (!selected || !isSameGameEntry(selected, routeEntry))) state.selectedReviewId = routeId;
+      }
     }
 
     saveHistoryEntry(id, payload.review, gameKey, getMetrics(entry, 'all'));
+    return entry;
+  }
+
+  function onReviewCaptured(id, payload) {
+    ingestReview(id, payload);
     renderUI({ keepScroll: state.panelOpen });
+  }
+
+  function syncPageModelsToCache() {
+    const wxFiber = findReviewFiber();
+    const models = wxFiber && wxFiber.memoizedProps && wxFiber.memoizedProps.models;
+    const choices = models && Array.isArray(models.choices) ? models.choices : null;
+    if (!choices || !choices.length) return false;
+
+    let added = false;
+    for (const c of choices) {
+      if (!c || c.state !== 'ready' || !c.id || !c.review || !Array.isArray(c.review.decisions)) continue;
+      if (reviewCache.has(c.id)) continue;
+      ingestReview(c.id, { reviewer: c.external ? 'external' : 'miai', review: c.review }, { keepSelection: true });
+      added = true;
+    }
+
+    const routeId = getRouteReviewId();
+    if (routeId) {
+      const routeEntry = reviewCache.get(routeId);
+      const selected = state.selectedReviewId ? reviewCache.get(state.selectedReviewId) : null;
+      const validSelection = Boolean(selected && (selected.id === routeId || (routeEntry && isSameGameEntry(selected, routeEntry))));
+      if (!validSelection) {
+        const curId = models.current && models.current.id;
+        if (curId && reviewCache.has(curId)) state.selectedReviewId = curId;
+        else if (routeEntry) state.selectedReviewId = routeId;
+      }
+    }
+    return added;
   }
 
   function hookFetch() {
@@ -765,7 +864,10 @@
       if (!reviewCache.has(rid)) {
         routeFallbackTimer = setTimeout(() => {
           routeFallbackTimer = null;
-          if (getRouteReviewId() === rid && !reviewCache.has(rid)) ensureReviewLoaded(rid);
+          if (getRouteReviewId() !== rid) return;
+          syncPageModelsToCache();
+          if (getActiveEntry(rid)) renderUI();
+          else ensureReviewLoaded(rid);
         }, 700);
       }
     } else {
@@ -790,35 +892,80 @@
     pageWin.addEventListener('popstate', handleRouteChange);
   }
 
-  function tryZeroRefreshJump(targetStep, totalSteps) {
+  function toCurrentFiber(fiber) {
+    if (!fiber) return null;
+    let top = fiber;
+    while (top.return) top = top.return;
+    const rootCurrent = top.stateNode && top.stateNode.current;
+    if (rootCurrent && rootCurrent !== top && fiber.alternate) return fiber.alternate;
+    return fiber;
+  }
+
+  function findReviewFiber() {
     try {
       const doc = pageWin.document || document;
       const roomEl = doc.querySelector('.rr-room.review') || doc.querySelector('.rr-room');
       const fiberKey = roomEl && Object.keys(roomEl).find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
-      if (!fiberKey) return false;
-
-      let wxFiber = null;
+      if (!fiberKey) return null;
       for (let f = roomEl[fiberKey], d = 0; d < 30 && f; d += 1, f = f.return) {
         const p = f.memoizedProps;
         if (p && typeof p.onStep === 'function' && 'initialStep' in p && 'models' in p) {
-          wxFiber = f;
-          break;
+          return toCurrentFiber(f);
         }
       }
-      if (!wxFiber) return false;
+    } catch (_) {}
+    return null;
+  }
+
+  function resolveModelSwitch(wxFiber, targetEntry) {
+    const models = wxFiber && wxFiber.memoizedProps && wxFiber.memoizedProps.models;
+    if (!models || !targetEntry) return { status: 'noop' };
+
+    const targetId = targetEntry.id || null;
+    const targetName = (targetEntry.review && targetEntry.review.bot_name) || null;
+    const choices = Array.isArray(models.choices) ? models.choices : [];
+    const matched =
+      (targetId && choices.find((c) => c && c.state === 'ready' && c.id === targetId)) ||
+      (targetName && choices.find((c) => c && c.state === 'ready' && c.name === targetName)) ||
+      null;
+
+    if (!matched) {
+      return targetId && targetId !== getRouteReviewId() ? { status: 'missing' } : { status: 'noop' };
+    }
+    if (typeof models.choose === 'function') {
+      return { status: 'switch', choose: models.choose, number: matched.number };
+    }
+    return { status: 'noop' };
+  }
+
+  function tryZeroRefreshJump(targetStep, totalSteps, targetEntry) {
+    try {
+      const wxFiber = findReviewFiber();
+      if (!wxFiber) return 'failed';
+
+      const modelSwitch = resolveModelSwitch(wxFiber, targetEntry);
+      if (modelSwitch.status === 'missing') return 'navigate';
 
       const clampedStep = totalSteps > 0 ? Math.min(Math.max(0, Math.round(targetStep)), totalSteps - 1) : Math.max(0, Math.round(targetStep));
       const urlAt = new URLSearchParams(getPageLocation().search).get('at');
       const rawCurAt = urlAt !== null && /^\d+$/.test(urlAt) ? Number(urlAt) : null;
       const curAt = rawCurAt !== null && totalSteps > 0 ? Math.min(rawCurAt, totalSteps - 1) : rawCurAt;
-      const modelCount = Array.isArray(wxFiber.memoizedProps.models) ? wxFiber.memoizedProps.models.length : 5;
+      const choices = wxFiber.memoizedProps.models && Array.isArray(wxFiber.memoizedProps.models.choices)
+        ? wxFiber.memoizedProps.models.choices
+        : null;
+      const modelCount = choices ? choices.length : 5;
 
       const commit = (dispatch) => {
+        if (modelSwitch.status === 'switch') {
+          try {
+            modelSwitch.choose(modelSwitch.number);
+          } catch (_) {}
+        }
         dispatch(clampedStep);
         try {
           wxFiber.memoizedProps.onStep(clampedStep);
         } catch (_) {}
-        return true;
+        return 'jumped';
       };
 
       let fallbackDispatch = null;
@@ -830,7 +977,7 @@
       }
       if (fallbackDispatch) return commit(fallbackDispatch);
     } catch (_) {}
-    return false;
+    return 'failed';
   }
 
   // ========== 5. 定位与拖拽 ==========
@@ -986,6 +1133,7 @@
         --mev-panel: var(--bg-panel, #ffffff);
         --mev-page: var(--bg-page, rgba(128,128,128,0.06));
         --mev-accent: var(--button, var(--link, #32415c));
+        --mev-accent-text: var(--text-inverse, var(--mev-panel, #ffffff));
         --mev-link: var(--link, #2f6feb);
         --mev-bad: var(--bad, #cf222e);
         --mev-warn: var(--warn, #d97706);
@@ -1181,9 +1329,27 @@
       .mev-item {
         display: flex; justify-content: space-between; align-items: center; gap: 8px;
         padding: 7px 9px; border-radius: 8px; border: 1px solid var(--mev-border); background: var(--mev-page);
-        text-decoration: none; color: inherit; transition: border-color 0.12s ease;
+        text-decoration: none; color: inherit; transition: border-color 0.12s ease, opacity 0.12s ease;
       }
       .mev-item:hover { border-color: var(--mev-link); }
+      .mev-item.is-last {
+        border-color: rgba(50,65,92,0.42);
+        border-color: color-mix(in srgb, var(--mev-accent) 46%, var(--mev-border));
+        background: rgba(50,65,92,0.06);
+        background: color-mix(in srgb, var(--mev-accent) 9%, var(--mev-page));
+        box-shadow: inset 3px 0 0 var(--mev-accent);
+      }
+      :root[data-theme="night"] .mev-item.is-last {
+        background: rgba(152,171,210,0.12);
+        background: color-mix(in srgb, var(--mev-accent) 13%, var(--mev-page));
+      }
+      .mev-item.is-last .mev-idx {
+        background: var(--mev-accent);
+        border-color: var(--mev-accent);
+        color: var(--mev-accent-text);
+      }
+      .mev-item.is-visited { opacity: 0.72; }
+      .mev-item.is-visited:hover { opacity: 1; }
       .mev-item-main { min-width: 0; flex: 1; }
       .mev-item-top { display: flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--mev-sub); }
       .mev-item-act { font-size: 12.5px; margin-top: 2px; }
@@ -1195,6 +1361,8 @@
       .mev-tag.blunder { background: rgba(207,34,46,0.11); background: color-mix(in srgb, var(--mev-bad) 12%, transparent); color: var(--mev-bad); }
       .mev-tag.mistake { background: rgba(217,119,6,0.14); background: color-mix(in srgb, var(--mev-warn) 15%, transparent); color: var(--warn, #b45309); }
       .mev-tag.inaccuracy { background: rgba(128,128,128,0.14); color: var(--mev-sub); }
+      .mev-tag.last { background: rgba(50,65,92,0.13); background: color-mix(in srgb, var(--mev-accent) 16%, transparent); color: var(--mev-accent); }
+      .mev-tag.visited { background: transparent; border: 1px solid var(--mev-border); color: var(--mev-sub); font-weight: 500; }
       .mev-extra-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-top: 6px; }
       .mev-foot { margin-top: 10px; font-size: 11px; color: var(--mev-sub); }
       .mev-more-btn {
@@ -1357,8 +1525,7 @@
       const actionEl = target.closest('[data-action]');
       const action = actionEl ? actionEl.getAttribute('data-action') : null;
       if (action === 'close') {
-        state.panelOpen = false;
-        return renderUI();
+        return closePanel();
       }
       if (action === 'toggle-extra') {
         state.showExtra = !state.showExtra;
@@ -1403,18 +1570,23 @@
       }
 
       const jumpEl = target.closest('[data-jump-step]');
-      if (jumpEl && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0)) {
+      if (jumpEl) {
         const step = Number(jumpEl.getAttribute('data-jump-step'));
-        if (!Number.isFinite(step)) return;
+        const at = Number(jumpEl.getAttribute('data-jump-at'));
         const activeEntry = getActiveEntry();
-        const allM = activeEntry ? getMetrics(activeEntry, 'all') : null;
-        const totalSteps =
-          (allM && allM.totalSteps) ||
-          (activeEntry && activeEntry.review && activeEntry.review.events ? activeEntry.review.events.length + 10 : 0);
-        if (tryZeroRefreshJump(step, totalSteps)) {
-          e.preventDefault();
-          state.panelOpen = false;
-          renderUI();
+        if (activeEntry && Number.isInteger(at)) markMistakeVisited(activeEntry.id, at);
+        if (!(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0)) {
+          if (!Number.isFinite(step)) return;
+          const allM = activeEntry ? getMetrics(activeEntry, 'all') : null;
+          const totalSteps =
+            (allM && allM.totalSteps) ||
+            (activeEntry && activeEntry.review && activeEntry.review.events ? activeEntry.review.events.length + 10 : 0);
+          if (tryZeroRefreshJump(step, totalSteps, activeEntry) === 'jumped') {
+            e.preventDefault();
+            closePanel();
+          }
+        } else {
+          renderUI({ keepScroll: true });
         }
         return;
       }
@@ -1526,10 +1698,19 @@
       return true;
     });
 
-    const pagePath = getPageLocation().pathname;
+    const mark = getReviewMark(entry.id);
+    const targetPath = entry.id ? `/r/${encodeURIComponent(entry.id)}` : getPageLocation().pathname;
     const listHtml = filteredMistakes.length
       ? `<div class="mev-list">${filteredMistakes
           .map((item, idx) => {
+            const isLast = mark !== null && mark.lastAt === item.at;
+            const isVisited = !isLast && mark !== null && mark.visited.has(item.at);
+            const itemCls = isLast ? ' is-last' : isVisited ? ' is-visited' : '';
+            const markBadge = isLast
+              ? '<span class="mev-tag last">上次</span>'
+              : isVisited
+                ? '<span class="mev-tag visited">已看</span>'
+                : '';
             const lossTone = m.hasReward
               ? item.tier === 'critical' || item.tier === 'blunder'
                 ? ' mev-neg'
@@ -1546,9 +1727,9 @@
                   return diff < 0.5 ? '0%' : `-${diff.toFixed(0)}%`;
                 })();
             return `
-              <a class="mev-item" href="${esc(`${pagePath}?at=${item.step}`)}" data-jump-step="${item.step}" title="跳转至第 ${item.step} 步">
+              <a class="mev-item${itemCls}" href="${esc(`${targetPath}?at=${item.step}`)}" data-jump-step="${item.step}" data-jump-at="${item.at}" title="跳转至第 ${item.step} 步">
                 <div class="mev-item-main">
-                  <div class="mev-item-top"><span class="mev-idx">${idx + 1}</span><span>${esc(item.handLabel)}</span>${tierBadge(item)}</div>
+                  <div class="mev-item-top"><span class="mev-idx">${idx + 1}</span><span>${esc(item.handLabel)}</span>${tierBadge(item)}${markBadge}</div>
                   <div class="mev-item-act">${esc(item.playedText)} → <b>${esc(item.bestText)}</b></div>
                 </div>
                 <div class="mev-item-right">
@@ -1787,6 +1968,22 @@
     };
   }
 
+  function closePanel() {
+    if (uiRoot && state.panelOpen) {
+      const bodyEl = uiRoot.querySelector('.mev-body');
+      if (bodyEl) {
+        state.savedBodyScroll = {
+          routeKey: state.routeKey,
+          activeTab: state.activeTab,
+          reviewId: state.selectedReviewId,
+          top: bodyEl.scrollTop,
+        };
+      }
+    }
+    state.panelOpen = false;
+    renderUI();
+  }
+
   function renderUI(opts = {}) {
     closeDropdown();
     dropdownRegistry = Object.create(null);
@@ -1826,7 +2023,7 @@
         const total = countUniqueGames(historyAll);
         return renderFab(total > 0 ? 'ready' : 'idle', total > 0 ? `复盘统计 ${total} 局` : '复盘统计', 'toggle', () => {
           state.panelOpen = true;
-          renderUI();
+          renderUI({ restoreScroll: true });
         });
       }
       const hv = renderHistoryTab(null, historyAll);
@@ -1836,12 +2033,15 @@
       navRightSelectHtml = hv.timeSelectHtml;
       bodyHtml = hv.bodyHtml;
     } else {
+      syncPageModelsToCache();
       const entry = getActiveEntry(rid);
       if (!entry) {
         const loading = isFetchPending(rid);
         return renderFab(loading ? 'loading' : 'idle', loading ? '正在加载复盘数据' : '加载复盘分析', 'load', () => {
+          syncPageModelsToCache();
           state.panelOpen = true;
-          ensureReviewLoaded(rid);
+          if (getActiveEntry(rid)) renderUI({ restoreScroll: true });
+          else ensureReviewLoaded(rid);
         });
       }
 
@@ -1854,7 +2054,7 @@
           : fmt(allM.simScore, 1);
         return renderFab('ready', metric ? `复盘分析 ${metric}` : '复盘分析', 'toggle', () => {
           state.panelOpen = true;
-          renderUI();
+          renderUI({ restoreScroll: true });
         });
       }
 
@@ -1916,9 +2116,9 @@
       }
     }
 
-    if (opts.keepScroll) {
-      const newBody = root.querySelector('.mev-body');
-      if (newBody) {
+    const newBody = root.querySelector('.mev-body');
+    if (newBody) {
+      if (opts.keepScroll) {
         newBody.scrollTop = prevScrollTop;
         if (opts.scrollToExtra) {
           requestAnimationFrame(() => {
@@ -1926,6 +2126,14 @@
             if (extraEl) extraEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
           });
         }
+      } else if (
+        opts.restoreScroll &&
+        state.savedBodyScroll &&
+        state.savedBodyScroll.routeKey === state.routeKey &&
+        state.savedBodyScroll.activeTab === state.activeTab &&
+        state.savedBodyScroll.reviewId === state.selectedReviewId
+      ) {
+        newBody.scrollTop = state.savedBodyScroll.top;
       }
     }
   }
@@ -1938,8 +2146,7 @@
     if (e.key !== 'Escape') return;
     if (openDropdown) closeDropdown();
     else if (state.panelOpen) {
-      state.panelOpen = false;
-      renderUI();
+      closePanel();
     }
   });
 
