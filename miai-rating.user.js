@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Miai Riichi 复盘分析增强
 // @namespace    https://github.com/windsnn/miai-rating
-// @version      1.0.0
+// @version      1.0.1
 // @description  为 riichi.miai.moe 提供基于期望 pt 损失（EV Loss）的复盘分析：单局失分分级、失分排序与局面跳转、打牌/副露分项统计、多局长期统计，附 NAGA 与 Mortal 风格参考评分
 // @author       Plana
 // @license      MIT
@@ -591,7 +591,7 @@
   const classifyLongTermLevel = (v) =>
     v === null || v === undefined || Number.isNaN(v)
       ? '—'
-      : v < 0.035 ? '优异' : v < 0.05 ? '优秀' : v < 0.07 ? '良好' : v < 0.095 ? '一般' : '偏弱';
+      : v < 0.015 ? 'AI？' : v < 0.025 ? '天凤级' : v < 0.035 ? '优异' : v < 0.05 ? '优秀' : v < 0.07 ? '良好' : v < 0.095 ? '一般' : '偏弱';
 
   function saveHistoryEntry(id, review, gameKey, precomputedMetrics) {
     const m = precomputedMetrics || computeMetrics(review, 'all');
