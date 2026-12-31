@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Miai Riichi 复盘分析增强
 // @namespace    https://github.com/windsnn/miai-rating
-// @version      1.1.1
+// @version      1.1.2
 // @description  为 riichi.miai.moe 提供基于期望 pt 损失（EV Loss）的复盘分析、多局长期统计与本地失误及以上（≥0.3pt）随机何切练习
 // @author       Plana
 // @license      MIT
@@ -329,7 +329,10 @@
     return { format, gameKey };
   }
 
+  const isDerivedReview = (review) => Boolean(review && (review.edited != null || review.branch != null));
+
   function computeGameKey(review) {
+    if (!review || review.edited != null) return null;
     const first = (review.events || []).find((e) => e && e.type === 'start_kyoku');
     const handSig =
       first && Array.isArray(first.tehais) && Array.isArray(first.tehais[review.seat])
@@ -337,7 +340,13 @@
         : '';
     const doraSig = (first && first.dora_marker) || '';
     if (!handSig && !doraSig) return null;
-    return `${resolveReviewFormat(review)}|${review.seat}|${(review.names || []).join(',')}|${doraSig}|${handSig}`;
+    const baseKey = `${resolveReviewFormat(review)}|${review.seat}|${(review.names || []).join(',')}|${doraSig}|${handSig}`;
+    if (review.branch != null) {
+      const b = review.branch;
+      const eventCount = Array.isArray(review.events) ? review.events.length : 0;
+      return `branch|${b.review || ''}|${b.at ?? ''}|${eventCount}|${baseKey}`;
+    }
+    return baseKey;
   }
 
   function buildEventContext(review) {
@@ -389,8 +398,10 @@
       }
     }
 
-    saveHistoryEntry(id, payload.review, gameKey, getMetrics(entry, 'all'));
-    pendingQuizEntries.set(entry.id, entry);
+    if (!isDerivedReview(payload.review)) {
+      saveHistoryEntry(id, payload.review, gameKey, getMetrics(entry, 'all'));
+      pendingQuizEntries.set(entry.id, entry);
+    }
     return entry;
   }
 
@@ -453,7 +464,7 @@
     const wrapped = function (input, init) {
       const url = typeof input === 'string' ? input : (input && (input.url || input.href)) || '';
       const method = (init && init.method) || (input && typeof input === 'object' && input.method) || 'GET';
-      const m = String(method).toUpperCase() === 'GET' ? url.match(API_REVIEW_RE) : null;
+      const m = String(method).toUpperCase() === 'GET' && getRouteReviewId() ? url.match(API_REVIEW_RE) : null;
       const rid = m ? m[1] : null;
       if (rid) adjustFetchPending(rid, 1);
 
@@ -837,6 +848,7 @@
       : v < 0.015 ? 'AI？' : v < 0.025 ? '天凤级' : v < 0.035 ? '优异' : v < 0.05 ? '优秀' : v < 0.07 ? '良好' : v < 0.095 ? '一般' : '偏弱';
 
   function saveHistoryEntry(id, review, gameKey, precomputedMetrics) {
+    if (!review || isDerivedReview(review)) return;
     const m = precomputedMetrics || computeMetrics(review, 'all');
     if (!m || m.n === 0) return;
 
