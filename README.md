@@ -16,6 +16,9 @@
 <p>
   <img src="https://raw.githubusercontent.com/windsnn/miai-rating/main/screenshots/multi-game-stats.png" alt="多局统计" width="420" />
 </p>
+<p>
+  <img src="https://raw.githubusercontent.com/windsnn/miai-rating/main/screenshots/random-quiz.png" alt="随机何切" width="560" />
+</p>
 
 ## 功能
 
@@ -29,10 +32,13 @@
 - **自动记录**：打开复盘页自动记入本地，首页可直接打开面板查看。
 - **分规则汇总**：四麻与三麻独立统计，支持按玩家、模型与时间段筛选，提供长期手均损失、场均损失、场均失误及跨规则归一化评级。
 
+### 随机何切
+- 从已保存的严重与致命失误（≥0.6pt）中随机出题，点选后列出该局所有已分析 AI 的选择；题面快照存于浏览器 `IndexedDB`，随 JSON 备份一并导出恢复。
+
 ## 说明
 
 - 悬浮按钮与桌面端面板标题栏可拖拽调整位置。
-- 历史记录仅保存在浏览器本地 `localStorage`，可在多局统计面板中通过 JSON 备份与恢复。
+- 历史记录与何切题库分别保存在浏览器本地 `localStorage` 与 `IndexedDB`，可在多局统计面板中通过 JSON 一并备份与恢复。
 
 ## License
 
