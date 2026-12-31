@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Miai Riichi 复盘分析增强
 // @namespace    https://github.com/windsnn/miai-rating
-// @version      1.1.0
-// @description  为 riichi.miai.moe 提供基于期望 pt 损失（EV Loss）的复盘分析、多局长期统计与本地严重/致命失误随机何切练习
+// @version      1.1.1
+// @description  为 riichi.miai.moe 提供基于期望 pt 损失（EV Loss）的复盘分析、多局长期统计与本地失误及以上（≥0.3pt）随机何切练习
 // @author       Plana
 // @license      MIT
 // @icon         https://riichi.miai.moe/media/riichi/favicon.ico
@@ -1511,7 +1511,7 @@
       for (const d of review.decisions) {
         if (!isValidDecision(d)) continue;
         map.set(d.at, d);
-        if (d.options.every((o) => numOrNull(o.reward) !== null) && calcDecisionLossPt(d) >= LOSS_THRESHOLDS.blunder) {
+        if (d.options.every((o) => numOrNull(o.reward) !== null) && calcDecisionLossPt(d) >= LOSS_THRESHOLDS.mistake) {
           targetAts.add(d.at);
         }
       }
