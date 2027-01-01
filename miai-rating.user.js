@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Miai Riichi 复盘分析增强
 // @namespace    https://github.com/windsnn/miai-rating
-// @version      1.1.3
+// @version      1.1.4
 // @description  为 riichi.miai.moe 提供基于期望 pt 损失（EV Loss）的复盘分析、多局长期统计与本地失误及以上（≥0.3pt）随机何切练习
 // @author       Plana
 // @license      MIT
@@ -601,16 +601,26 @@
     return Boolean(best && best.event && best.event.type === 'dahai' && played && played.event && played.event.type === 'dahai');
   }
 
-  const speculativeDiscardOf = (d) =>
-    (d && Array.isArray(d.speculative_discards) && d.speculative_discards[0] && d.speculative_discards[0].event) || null;
-
   function findReachDiscardIndex(events, at, viewer) {
     if (!Array.isArray(events) || viewer == null || !events[at] || events[at].type !== 'reach') return -1;
     for (let j = at + 1; j < events.length; j++) {
       const e = events[j];
       if (!e) continue;
-      if (e.type === 'tsumo' || e.type === 'start_kyoku' || e.type === 'end_kyoku' || e.type === 'hora' || e.type === 'ryukyoku') break;
       if (e.type === 'dahai' && e.actor === viewer && e.pai && e.pai !== '?') return j;
+      if (STEP_EVENTS.has(e.type) || e.type === 'start_kyoku' || e.type === 'end_kyoku' || e.type === 'hora') break;
+    }
+    return -1;
+  }
+
+  function findPrecedingReachIndex(events, at, viewer) {
+    if (!Array.isArray(events) || viewer == null) return -1;
+    const cur = events[at];
+    if (!cur || cur.type !== 'dahai' || cur.actor !== viewer) return -1;
+    for (let j = at - 1; j >= 0; j--) {
+      const e = events[j];
+      if (!e) continue;
+      if (e.type === 'reach' && e.actor === viewer) return j;
+      if (STEP_EVENTS.has(e.type) || e.type === 'start_kyoku' || e.type === 'end_kyoku' || e.type === 'hora') break;
     }
     return -1;
   }
@@ -620,14 +630,12 @@
     return idx >= 0 ? events[idx] : null;
   }
 
-  function resolveBestReachDiscard(events, at, decision, decisionMap, viewer) {
-    const spec = speculativeDiscardOf(decision);
-    if (spec) return spec;
-    const reachIdx = findReachDiscardIndex(events, at, viewer);
-    if (reachIdx < 0) return null;
-    const nextDec = decisionMap && decisionMap.get(reachIdx);
+  function resolvePairedReachDiscard(events, at, decisionMap, viewer) {
+    const discardIdx = findReachDiscardIndex(events, at, viewer);
+    if (discardIdx < 0) return null;
+    const nextDec = decisionMap && decisionMap.get(discardIdx);
     const nextBest = nextDec && nextDec.options[0] && nextDec.options[0].event;
-    return nextBest && nextBest.type === 'dahai' ? nextBest : events[reachIdx];
+    return nextBest && nextBest.type === 'dahai' ? nextBest : events[discardIdx];
   }
 
   function formatAction(ev, reachPai) {
@@ -712,14 +720,12 @@
       tiers[tier].loss += lossPt;
 
       if (!d.matched || d.bad || lossPt > 0) {
-        const playedReachPai = played.event && played.event.type === 'reach' ? findReachDiscard(review.events, d.at, review.seat)?.pai : null;
-        const bestReachPai = best.event && best.event.type === 'reach' ? resolveBestReachDiscard(review.events, d.at, d, null, review.seat)?.pai : null;
         mistakes.push({
           at: d.at,
           step: ctx.stepAt[d.at] ?? 0,
           handLabel: formatHandLabel(ctx.eventMeta[d.at]),
-          playedText: formatAction(played.event, playedReachPai),
-          bestText: formatAction(best.event, bestReachPai),
+          playedText: formatAction(played.event),
+          bestText: formatAction(best.event),
           playedP: pPlayed,
           bestP: pBest,
           lossPt,
@@ -1073,7 +1079,7 @@
   const isQuizKeyOfGame = (key, gameKey) =>
     Boolean(gameKey && typeof key === 'string' && key.startsWith(`${gameKey}|`) && key.lastIndexOf('|') === gameKey.length);
 
-  function normalizeQuizEvent(ev, specDiscard) {
+  function normalizeQuizEvent(ev, reachDiscard) {
     if (!ev || typeof ev !== 'object' || typeof ev.type !== 'string' || !ev.type) return { type: 'unknown' };
     const out = { type: ev.type };
     if (typeof ev.pai === 'string' && ev.pai) out.pai = ev.pai;
@@ -1087,13 +1093,13 @@
       if (k) out.callKey = k;
     }
     if (ev.type === 'reach') {
-      const spPai =
-        (specDiscard && typeof specDiscard.pai === 'string' && specDiscard.pai) ||
+      const reachPai =
+        (reachDiscard && typeof reachDiscard.pai === 'string' && reachDiscard.pai) ||
         (typeof ev.speculativePai === 'string' && ev.speculativePai) ||
         '';
-      if (spPai) {
-        out.speculativePai = spPai;
-        if (specDiscard && specDiscard.pai ? specDiscard.tsumogiri : ev.speculativeTsumogiri) {
+      if (reachPai) {
+        out.speculativePai = reachPai;
+        if (reachDiscard && reachDiscard.pai ? reachDiscard.tsumogiri : ev.speculativeTsumogiri) {
           out.speculativeTsumogiri = true;
         }
       }
@@ -1214,12 +1220,12 @@
     if (!incM) return curM;
     const curEv = curM.event;
     const incEv = incM.event;
-    const nextEv =
-      curEv.type === 'unknown' && incEv.type !== 'unknown'
-        ? incEv
-        : curEv.type === 'reach' && !curEv.speculativePai && incEv.type === 'reach' && incEv.speculativePai
-          ? incEv
-          : curEv;
+    const reachDiscardChanged =
+      curEv.type === 'reach' &&
+      incEv.type === 'reach' &&
+      ((curEv.speculativePai || '') !== (incEv.speculativePai || '') ||
+        Boolean(curEv.speculativeTsumogiri) !== Boolean(incEv.speculativeTsumogiri));
+    const nextEv = (curEv.type === 'unknown' && incEv.type !== 'unknown') || reachDiscardChanged ? incEv : curEv;
     const nextReviewId = curM.reviewId || incM.reviewId || null;
     const nextStep = curM.reviewId ? curM.step : incM.reviewId ? incM.step : curM.step;
     if (nextEv === curEv && nextReviewId === curM.reviewId && nextStep === curM.step) return curM;
@@ -1272,6 +1278,12 @@
     const canDiscard = Boolean(existing.canDiscard || incoming.canDiscard);
     if (canDiscard !== existing.canDiscard) changed = true;
 
+    const hasPairedReach = Object.values(models).some((m) => m && m.event && m.event.type === 'reach' && m.event.speculativePai);
+    const keepExistingReachText =
+      hasPairedReach && incoming.playedText === '立直' && typeof existing.playedText === 'string' && existing.playedText.startsWith('立直（');
+    const playedText = keepExistingReachText ? existing.playedText : incoming.playedText || existing.playedText;
+    if (playedText !== existing.playedText) changed = true;
+
     const east = Boolean(existing.east || incoming.east);
     if (east !== Boolean(existing.east)) changed = true;
 
@@ -1282,7 +1294,7 @@
       player: existing.player,
       format: existing.format,
       at: existing.at,
-      playedText: existing.playedText,
+      playedText,
       canDiscard,
       models,
       snap: existing.snap,
@@ -1458,6 +1470,16 @@
     }, false);
   }
 
+  function quizDBDeleteKeys(keys) {
+    const list = Array.isArray(keys) ? keys.filter((k) => typeof k === 'string' && k) : [];
+    if (!list.length) return Promise.resolve(true);
+    return withQuizStore('readwrite', (store, tx, resolve) => {
+      for (const key of list) store.delete(key);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = tx.onabort = () => resolve(false);
+    }, false);
+  }
+
   // ========== 5. 何切题面提取与采集调度 ==========
   function extractCallButtons(decisions) {
     const seenKeys = new Set();
@@ -1535,13 +1557,14 @@
     );
   }
 
-  function extractQuizSnapshotsFromReviews(reviewEntries, gameKey, extraAts, roomCtx) {
+  function extractQuizSnapshotsFromReviews(reviewEntries, gameKey, existingRecords, roomCtx) {
+    const empty = { items: [], obsoleteKeys: [] };
     const roomView = roomCtx && roomCtx.view;
-    if (!roomView || !Array.isArray(roomView.steps) || !Array.isArray(roomView.stepAt)) return [];
+    if (!roomView || !Array.isArray(roomView.steps) || !Array.isArray(roomView.stepAt)) return empty;
     const valid = (reviewEntries || []).filter(
       (e) => e && e.id && e.review && Array.isArray(e.review.events) && Array.isArray(e.review.decisions)
     );
-    if (!valid.length) return [];
+    if (!valid.length) return empty;
 
     const roomReview = (roomCtx.read && roomCtx.read.review) || null;
     const roomIdx = roomReview ? valid.findIndex((e) => e.review === roomReview) : -1;
@@ -1550,7 +1573,7 @@
       valid.unshift(matched);
     }
 
-    const targetAts = new Set(extraAts || []);
+    const targetAts = new Set();
     const decMaps = valid.map((entry) => {
       const { id, review } = entry;
       const map = new Map();
@@ -1559,23 +1582,38 @@
       for (const d of review.decisions) {
         if (!isValidDecision(d)) continue;
         map.set(d.at, d);
-        if (calcDecisionLossPt(d) >= LOSS_THRESHOLDS.mistake) {
-          targetAts.add(d.at);
-        }
+      }
+      for (const d of map.values()) {
+        if (calcDecisionLossPt(d) < LOSS_THRESHOLDS.mistake) continue;
+        const reachAt = findPrecedingReachIndex(review.events, d.at, review.seat);
+        targetAts.add(reachAt >= 0 && map.has(reachAt) ? reachAt : d.at);
       }
       return { id, review, bot, stepAt, map };
     });
-    if (!targetAts.size) return [];
 
     const primary = decMaps[0];
     const review = primary.review;
     const events = review.events;
+    const viewer = review.seat;
+    const replacedByReach = new Map();
+    for (const q of existingRecords || []) {
+      if (!q || !Number.isInteger(q.at)) continue;
+      const reachAt = findPrecedingReachIndex(events, q.at, viewer);
+      if (reachAt >= 0 && decMaps.some((m) => m.map.has(reachAt))) {
+        targetAts.add(reachAt);
+        if (typeof q.key === 'string' && q.key) replacedByReach.set(q.key, reachAt);
+      } else {
+        targetAts.add(q.at);
+      }
+    }
+    if (!targetAts.size) return empty;
+
     const roomEvents = roomReview && Array.isArray(roomReview.events) ? roomReview.events : null;
     const format = resolveReviewFormat(review);
-    const viewer = review.seat;
     const keyPrefix = gameKey || primary.id;
     const now = Date.now();
     const results = [];
+    const builtAts = new Set();
 
     for (const i of Array.from(targetAts).sort((a, b) => a - b)) {
       const ev = events[i];
@@ -1591,6 +1629,7 @@
 
       const models = Object.create(null);
       const matchedDecisions = [];
+      let hasPairedReach = false;
       for (const m of decMaps) {
         const mEv = m.review.events && m.review.events[i];
         if (m !== primary && (!mEv || mEv.type !== ev.type)) continue;
@@ -1598,9 +1637,11 @@
         if (!d) continue;
         matchedDecisions.push(d);
         const bestEv = d.options[0].event;
-        const specDiscard = bestEv && bestEv.type === 'reach' ? resolveBestReachDiscard(m.review.events, i, d, m.map, m.review.seat) : null;
+        const pairedReach = ev.type === 'reach' && bestEv && bestEv.type === 'reach';
+        if (pairedReach) hasPairedReach = true;
+        const reachDiscard = pairedReach ? resolvePairedReachDiscard(m.review.events, i, m.map, m.review.seat) : null;
         models[m.bot] = {
-          event: normalizeQuizEvent(bestEv, specDiscard),
+          event: normalizeQuizEvent(bestEv, reachDiscard),
           reviewId: m.id,
           step: (m.review === roomReview ? step : m.stepAt[i]) ?? step,
         };
@@ -1610,7 +1651,7 @@
       const calls = extractCallButtons(matchedDecisions);
       const refDecision = matchedDecisions[0];
       const playedEv = refDecision.options[refDecision.played].event;
-      const playedReachPai = playedEv && playedEv.type === 'reach' ? findReachDiscard(events, i, viewer)?.pai : null;
+      const playedReachPai = hasPairedReach ? findReachDiscard(events, i, viewer)?.pai : null;
       const item = {
         key: `${keyPrefix}|${i}`,
         savedAt: now,
@@ -1625,9 +1666,14 @@
       if (review.east) item.east = true;
       if (calls.length) item.calls = calls;
       results.push(item);
+      builtAts.add(i);
     }
 
-    return results;
+    const obsoleteKeys = [];
+    for (const [oldKey, reachAt] of replacedByReach.entries()) {
+      if (builtAts.has(reachAt)) obsoleteKeys.push(oldKey);
+    }
+    return { items: results, obsoleteKeys };
   }
 
   const isRoomContextForEntry = (roomCtx, entry) =>
@@ -1682,10 +1728,12 @@
           gameKey ? [entry, ...getSameGameEntries(entry).filter((c) => c.id !== entry.id)] : [entry]
         ).filter((c) => savedIds.has(c.id));
         if (!entries.length) return;
-        const existing = gameKey ? await quizDBGetByGameKey(gameKey) : [];
-        const items = extractQuizSnapshotsFromReviews(entries, gameKey, existing.map((q) => q.at), roomCtx);
-        if (!items.length) return;
-        await quizDBPutMany(items);
+        const existing = await quizDBGetByGameKey(gameKey || entry.id);
+        const { items, obsoleteKeys } = extractQuizSnapshotsFromReviews(entries, gameKey, existing, roomCtx);
+        if (items.length) {
+          const putRes = await quizDBPutMany(items);
+          if (putRes && putRes.ok && obsoleteKeys.length) await quizDBDeleteKeys(obsoleteKeys);
+        }
       }).catch(() => {});
     }
     if (!pendingQuizEntries.size) stopQuizCaptureWatch();
