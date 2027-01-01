@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Miai Riichi 复盘分析增强
 // @namespace    https://github.com/windsnn/miai-rating
-// @version      1.1.2
+// @version      1.1.3
 // @description  为 riichi.miai.moe 提供基于期望 pt 损失（EV Loss）的复盘分析、多局长期统计与本地失误及以上（≥0.3pt）随机何切练习
 // @author       Plana
 // @license      MIT
@@ -382,7 +382,6 @@
     const gameKey = computeGameKey(payload.review);
     const entry = {
       id,
-      reviewer: payload.reviewer || 'miai',
       review: payload.review,
       gameKey,
       metricsCache: Object.create(null),
@@ -425,7 +424,7 @@
     for (const c of choices) {
       if (!c || c.state !== 'ready' || !c.id || !c.review || !Array.isArray(c.review.decisions)) continue;
       if (reviewCache.has(c.id)) continue;
-      ingestReview(c.id, { reviewer: c.external ? 'external' : 'miai', review: c.review }, { keepSelection: true });
+      ingestReview(c.id, { review: c.review }, { keepSelection: true });
       added = true;
     }
     return added;
@@ -669,8 +668,6 @@
     const items =
       scope === 'dahai' ? allValid.filter(isDahaiDecision) : scope === 'calls' ? allValid.filter((d) => !isDahaiDecision(d)) : allValid;
     const n = items.length;
-    const hasReward = allValid.length > 0 && allValid.every((d) => d.options.every((o) => numOrNull(o.reward) !== null));
-
     const ctx = precomputedEventCtx || buildEventContext(review);
 
     const tiers = {
@@ -682,7 +679,7 @@
       critical: { count: 0, loss: 0 },
     };
 
-    let top1Count = 0, miaiBadCount = 0, ge03Count = 0, ge06Count = 0;
+    let miaiBadCount = 0, ge03Count = 0, ge06Count = 0;
     let sumQNorm = 0, sumSim4 = 0, sumNagaClassic = 0, sumNagaDiff = 0, sumLoss = 0, sumBadLoss = 0;
     const mistakes = [];
 
@@ -690,7 +687,6 @@
       const opts = d.options;
       const best = opts[0];
       const played = opts[d.played];
-      if (d.matched) top1Count += 1;
       if (d.bad) miaiBadCount += 1;
 
       const pBest = numOrNull(best.p) ?? 0;
@@ -700,26 +696,22 @@
       sumNagaClassic += d.matched ? 1 : Math.max(0, 1 - pBest);
       sumNagaDiff += Math.max(0, 1 - Math.max(0, pBest - pPlayed));
 
-      let lossPt = null;
-      let tier = 'minor';
-      if (hasReward) {
-        let rMax = -Infinity, rMin = Infinity;
-        for (const o of opts) {
-          if (o.reward > rMax) rMax = o.reward;
-          if (o.reward < rMin) rMin = o.reward;
-        }
-        sumQNorm += rMax === rMin ? 1 : (played.reward - rMin) / (rMax - rMin);
-        lossPt = calcDecisionLossPt(d);
-        sumLoss += lossPt;
-        if (d.bad) sumBadLoss += lossPt;
-        if (lossPt >= LOSS_THRESHOLDS.mistake) ge03Count += 1;
-        if (lossPt >= LOSS_THRESHOLDS.blunder) ge06Count += 1;
-        tier = classifyTier(lossPt);
-        tiers[tier].count += 1;
-        tiers[tier].loss += lossPt;
+      let rMax = -Infinity, rMin = Infinity;
+      for (const o of opts) {
+        if (o.reward > rMax) rMax = o.reward;
+        if (o.reward < rMin) rMin = o.reward;
       }
+      sumQNorm += rMax === rMin ? 1 : (played.reward - rMin) / (rMax - rMin);
+      const lossPt = calcDecisionLossPt(d);
+      sumLoss += lossPt;
+      if (d.bad) sumBadLoss += lossPt;
+      if (lossPt >= LOSS_THRESHOLDS.mistake) ge03Count += 1;
+      if (lossPt >= LOSS_THRESHOLDS.blunder) ge06Count += 1;
+      const tier = classifyTier(lossPt);
+      tiers[tier].count += 1;
+      tiers[tier].loss += lossPt;
 
-      if (!d.matched || d.bad || (lossPt !== null && lossPt > 0)) {
+      if (!d.matched || d.bad || lossPt > 0) {
         const playedReachPai = played.event && played.event.type === 'reach' ? findReachDiscard(review.events, d.at, review.seat)?.pai : null;
         const bestReachPai = best.event && best.event.type === 'reach' ? resolveBestReachDiscard(review.events, d.at, d, null, review.seat)?.pai : null;
         mistakes.push({
@@ -737,21 +729,17 @@
       }
     }
 
-    mistakes.sort((a, b) => (hasReward && b.lossPt !== a.lossPt ? b.lossPt - a.lossPt : b.bestP - b.playedP - (a.bestP - a.playedP)));
+    mistakes.sort((a, b) => (b.lossPt !== a.lossPt ? b.lossPt - a.lossPt : b.bestP - b.playedP - (a.bestP - a.playedP)));
 
     return {
-      n, hasReward, totalSteps: ctx.totalSteps, tiers, ge03Count, ge06Count,
-      mortalRating: hasReward && n ? 100 * Math.pow(sumQNorm / n, 2) : null,
+      n, totalSteps: ctx.totalSteps, tiers, ge03Count, ge06Count, miaiBadCount,
+      mortalRating: n ? 100 * Math.pow(sumQNorm / n, 2) : null,
       simScore: n ? (sumSim4 / n) * 100 : null,
       nagaClassic: n ? (sumNagaClassic / n) * 100 : null,
       nagaDiff: n ? (sumNagaDiff / n) * 100 : null,
-      top1Rate: n ? (top1Count / n) * 100 : null,
-      top1Count,
-      miaiBadCount,
-      miaiBadRate: n ? (miaiBadCount / n) * 100 : null,
-      totalLossPt: hasReward && n ? sumLoss : null,
-      meanLossPt: hasReward && n ? sumLoss / n : null,
-      badLossPt: hasReward && n ? sumBadLoss : null,
+      totalLossPt: n ? sumLoss : null,
+      meanLossPt: n ? sumLoss / n : null,
+      badLossPt: n ? sumBadLoss : null,
       mistakes,
     };
   }
@@ -759,17 +747,7 @@
   // ========== 3. 多局历史记录与备份恢复 ==========
   function loadHistory() {
     const arr = readJSON(KEYS.history, []);
-    if (!Array.isArray(arr)) return [];
-    let migrated = false;
-    const list = arr.map((item) => {
-      if (!item || typeof item !== 'object') return item;
-      const { format, gameKey } = resolveRecordFormatAndKey(item);
-      if (item.format === format && item.gameKey === gameKey) return item;
-      migrated = true;
-      return { ...item, format, gameKey };
-    });
-    if (migrated) saveHistory(list);
-    return list;
+    return Array.isArray(arr) ? arr : [];
   }
 
   function saveHistory(list) {
@@ -816,6 +794,11 @@
     const player = typeof raw.player === 'string' ? raw.player.trim() : '';
     const n = numOrNull(raw.n, 1);
     if (!id || !SAFE_ID_RE.test(id) || !player || n === null) return null;
+    const nInt = Math.round(n);
+    const rawMean = numOrNull(raw.meanLossPt, 0);
+    const rawTotal = numOrNull(raw.totalLossPt, 0);
+    const meanLossPt = rawMean !== null ? rawMean : rawTotal !== null ? rawTotal / nInt : null;
+    const totalLossPt = rawTotal !== null ? rawTotal : rawMean !== null ? rawMean * nInt : null;
     const { format, gameKey } = resolveRecordFormatAndKey(raw);
     return {
       id,
@@ -825,13 +808,12 @@
       mode: typeof raw.mode === 'string' && raw.mode ? raw.mode : 'unknown',
       bot: typeof raw.bot === 'string' && raw.bot ? raw.bot : 'Miai',
       player,
-      n: Math.round(n),
-      meanLossPt: numOrNull(raw.meanLossPt, 0),
-      totalLossPt: numOrNull(raw.totalLossPt, 0),
+      n: nInt,
+      meanLossPt,
+      totalLossPt,
       ge03Count: numOrNull(raw.ge03Count, 0),
       ge06Count: numOrNull(raw.ge06Count, 0),
       ptSpan: posNum(raw.ptSpan),
-      simScore: numOrNull(raw.simScore, 0),
     };
   }
 
@@ -847,28 +829,25 @@
       ? '—'
       : v < 0.015 ? 'AI？' : v < 0.025 ? '天凤级' : v < 0.035 ? '优异' : v < 0.05 ? '优秀' : v < 0.07 ? '良好' : v < 0.095 ? '一般' : '偏弱';
 
-  function saveHistoryEntry(id, review, gameKey, precomputedMetrics) {
-    if (!review || isDerivedReview(review)) return;
-    const m = precomputedMetrics || computeMetrics(review, 'all');
+  function saveHistoryEntry(id, review, gameKey, m) {
     if (!m || m.n === 0) return;
 
     const format = resolveReviewFormat(review);
     const bot = review.bot_name || 'Miai';
     const profileKey = buildProfileKey(format, bot);
-    const resolvedGameKey = gameKey !== undefined ? gameKey : computeGameKey(review);
     const existingList = loadHistory();
 
     let earliestSavedAt = null;
     for (const x of existingList) {
       if (!x || numOrNull(x.savedAt) === null) continue;
-      if (x.id === id || (resolvedGameKey && x.gameKey === resolvedGameKey)) {
+      if (x.id === id || (gameKey && x.gameKey === gameKey)) {
         if (earliestSavedAt === null || x.savedAt < earliestSavedAt) earliestSavedAt = x.savedAt;
       }
     }
 
     const record = {
       id,
-      gameKey: resolvedGameKey,
+      gameKey,
       savedAt: earliestSavedAt ?? Date.now(),
       format,
       mode: review.mode || 'unknown',
@@ -880,7 +859,6 @@
       ge03Count: m.ge03Count,
       ge06Count: m.ge06Count,
       ptSpan: computePtSpan(review),
-      simScore: m.simScore,
     };
 
     const list = existingList.filter((x) => x && !isSameHistoryRecord(x, id, record.gameKey, profileKey));
@@ -891,27 +869,47 @@
 
   function deleteHistoryEntry(id) {
     if (!id || !window.confirm('确认删除该条复盘记录？')) return;
-    saveHistory(loadHistory().filter((x) => x && x.id !== id));
+    const all = loadHistory();
+    const target = all.find((x) => x && x.id === id);
+    if (!target) return;
+    const remaining = all.filter((x) => x && x.id !== id);
+    if (!saveHistory(remaining).ok) return;
+    if (reviewMarks.delete(id)) saveReviewMarks();
+    pendingQuizEntries.delete(id);
+    if (!pendingQuizEntries.size) stopQuizCaptureWatch();
+    const hasRemainingGame = Boolean(target.gameKey && remaining.some((x) => x && x.gameKey === target.gameKey));
+    enqueueQuizTask(() => quizDBDeleteForHistory(target, hasRemainingGame)).catch(() => {});
     renderUI({ keepScroll: true });
   }
 
-  async function exportHistoryBackup() {
-    const records = loadHistory();
-    const loadedQuizzes = await enqueueQuizTask(() => quizDBGetAll()).catch(() => null);
+  const sanitizeFilenamePart = (name) =>
+    String(name || '')
+      .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/g, '_')
+      .replace(/\s+/g, ' ')
+      .replace(/^[\s.]+|[\s.]+$/g, '')
+      .slice(0, 48)
+      .replace(/[\s.]+$/, '');
+
+  async function exportHistoryBackup(player) {
+    if (!player) return;
+    const records = loadHistory().filter((x) => x && x.player === player);
+    const loadedQuizzes = await enqueueQuizTask(() => quizDBGetByPlayer(player)).catch(() => null);
     const quizReadFailed = loadedQuizzes === null;
     const quizzes = Array.isArray(loadedQuizzes) ? loadedQuizzes : [];
     if (!records.length && !quizzes.length) {
       return window.alert(quizReadFailed ? '何切题库读取失败，且暂无可备份的复盘记录。' : '暂无可备份的复盘记录或何切题目。');
     }
-    const payload = { app: 'miai-ev-tracker', version: 2, exportedAt: Date.now(), records };
+    const payload = { app: 'miai-ev-tracker', version: 2, exportedAt: Date.now(), player, records };
     if (quizzes.length) payload.quizzes = quizzes;
     const jsonText = quizzes.length ? JSON.stringify(payload) : JSON.stringify(payload, null, 2);
     const partialNote = quizReadFailed ? '（注：何切题库读取失败，未包含在备份中）' : '';
+    const safePlayer = sanitizeFilenamePart(player);
+    const fileName = `miai-history-${safePlayer ? `${safePlayer}-` : ''}${formatDateInput(Date.now())}.json`;
     try {
       const url = URL.createObjectURL(new Blob([jsonText], { type: 'application/json;charset=utf-8' }));
       const a = Object.assign(document.createElement('a'), {
         href: url,
-        download: `miai-history-${formatDateInput(Date.now())}.json`,
+        download: fileName,
       });
       a.style.display = 'none';
       document.body.appendChild(a);
@@ -1051,7 +1049,6 @@
   const quizState = {
     open: false,
     loading: false,
-    player: 'all',
     format: 4,
     pool: null,
     current: null,
@@ -1348,7 +1345,10 @@
       req.onerror = () => resolve(fallback);
     }, fallback);
 
-  const quizDBGetAll = () => quizDBRead((store) => store.getAll());
+  const quizDBGetByPlayer = (player) =>
+    quizDBRead((store) => store.getAll()).then((rows) =>
+      Array.isArray(rows) ? rows.filter((q) => q && q.player === player) : null
+    );
   const quizDBGetByGameKey = (gameKey) => {
     if (!gameKey) return Promise.resolve([]);
     const prefix = `${gameKey}|`;
@@ -1420,6 +1420,42 @@
         );
       tx.onerror = tx.onabort = () => resolve(failRes);
     }, failRes);
+  }
+
+  function quizDBDeleteForHistory(record, hasRemainingGame) {
+    const keyPrefix = record && (record.gameKey || record.id);
+    if (!keyPrefix) return Promise.resolve(false);
+    const prefix = `${keyPrefix}|`;
+    const range = IDBKeyRange.bound(prefix, `${prefix}\uffff`);
+
+    return withQuizStore('readwrite', (store, tx, resolve) => {
+      const req = store.openCursor(range);
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        const item = cursor.value;
+        if (item && isQuizKeyOfGame(item.key, keyPrefix)) {
+          if (!hasRemainingGame) {
+            cursor.delete();
+          } else if (item.models && typeof item.models === 'object') {
+            const nextModels = Object.create(null);
+            let changed = false;
+            for (const [bot, m] of Object.entries(item.models)) {
+              const isTarget = (m && m.reviewId === record.id) || (bot === record.bot && (!m || !m.reviewId));
+              if (isTarget) changed = true;
+              else nextModels[bot] = m;
+            }
+            if (changed) {
+              if (Object.keys(nextModels).length) cursor.update({ ...item, models: nextModels });
+              else cursor.delete();
+            }
+          }
+        }
+        cursor.continue();
+      };
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = tx.onabort = () => resolve(false);
+    }, false);
   }
 
   // ========== 5. 何切题面提取与采集调度 ==========
@@ -1523,7 +1559,7 @@
       for (const d of review.decisions) {
         if (!isValidDecision(d)) continue;
         map.set(d.at, d);
-        if (d.options.every((o) => numOrNull(o.reward) !== null) && calcDecisionLossPt(d) >= LOSS_THRESHOLDS.mistake) {
+        if (calcDecisionLossPt(d) >= LOSS_THRESHOLDS.mistake) {
           targetAts.add(d.at);
         }
       }
@@ -1641,9 +1677,11 @@
       capturedGames.add(gk);
       const gameKey = entry.gameKey || null;
       enqueueQuizTask(async () => {
-        const entries = gameKey
-          ? [entry, ...getSameGameEntries(entry).filter((c) => c.id !== entry.id)]
-          : [entry];
+        const savedIds = new Set(loadHistory().map((x) => x && x.id).filter(Boolean));
+        const entries = (
+          gameKey ? [entry, ...getSameGameEntries(entry).filter((c) => c.id !== entry.id)] : [entry]
+        ).filter((c) => savedIds.has(c.id));
+        if (!entries.length) return;
         const existing = gameKey ? await quizDBGetByGameKey(gameKey) : [];
         const items = extractQuizSnapshotsFromReviews(entries, gameKey, existing.map((q) => q.at), roomCtx);
         if (!items.length) return;
@@ -1891,14 +1929,9 @@
     pageWin.location.href = `/r/${reviewId}?at=${safeStep}`;
   }
 
-  function getQuizPlayerPool() {
-    const all = quizState.pool || [];
-    return quizState.player && quizState.player !== 'all' ? all.filter((q) => q && q.player === quizState.player) : all;
-  }
-
   function getQuizFormatCounts() {
     let c4 = 0, c3 = 0;
-    for (const q of getQuizPlayerPool()) {
+    for (const q of quizState.pool || []) {
       if (q) q.format === 3 ? (c3 += 1) : (c4 += 1);
     }
     return { 4: c4, 3: c3 };
@@ -1926,7 +1959,7 @@
   }
 
   function pickNextQuiz() {
-    const pool = getQuizPlayerPool().filter((q) => normFormat(q.format) === quizState.format);
+    const pool = (quizState.pool || []).filter((q) => normFormat(q.format) === quizState.format);
     resetQuizTurn();
     if (!pool.length) {
       quizState.current = null;
@@ -2016,13 +2049,13 @@
     if (quizRoot) quizRoot.innerHTML = '';
   }
 
-  async function openQuizModal(player = 'all', format = 4) {
+  async function openQuizModal(player, format = 4) {
+    if (!player) return;
     const seq = ++quizOpenSeq;
     clearQuizLoadingTimer();
     flushPendingQuizCaptures();
     if (state.panelOpen) closePanel();
     quizState.open = true;
-    quizState.player = player || 'all';
     quizState.format = normFormat(format);
     quizState.recentKeys = [];
     resetQuizSession();
@@ -2043,7 +2076,7 @@
 
     let loaded = null;
     try {
-      [, loaded] = await Promise.all([ensureTileFaces(), enqueueQuizTask(() => quizDBGetAll())]);
+      [, loaded] = await Promise.all([ensureTileFaces(), enqueueQuizTask(() => quizDBGetByPlayer(player))]);
     } catch (_) {
       loaded = null;
     }
@@ -3281,14 +3314,14 @@
         return closePanel();
       }
       if (action === 'open-quiz') {
-        return openQuizModal(actionEl.getAttribute('data-player') || 'all', normFormat(actionEl.getAttribute('data-format')));
+        return openQuizModal(actionEl.getAttribute('data-player'), normFormat(actionEl.getAttribute('data-format')));
       }
       if (action === 'toggle-extra') {
         state.showExtra = !state.showExtra;
         return renderUI({ keepScroll: true, scrollToExtra: state.showExtra });
       }
       if (action === 'import-history') return triggerImportPicker();
-      if (action === 'export-history') return exportHistoryBackup();
+      if (action === 'export-history') return exportHistoryBackup(actionEl.getAttribute('data-player'));
       if (action === 'show-more-history') {
         state.historyLimit += HISTORY_PAGE_SIZE;
         return renderUI({ keepScroll: true });
@@ -3422,34 +3455,24 @@
       )
       .join('')}</div>`;
 
-  const tierBadge = (item) =>
-    item.lossPt === null ? (item.bad ? TIER_TAGS.blunder.replace('严重', '恶手') : '') : TIER_TAGS[item.tier] || '';
+  const tierBadge = (item) => TIER_TAGS[item.tier] || '';
 
   function renderCurrentTab(entry, allM) {
     const m = state.scope === 'all' ? allM : getMetrics(entry, state.scope);
-    const activeFilter = m.hasReward ? state.tierFilter : state.tierFilter === 'bad' ? 'bad' : 'all';
+    const activeFilter = state.tierFilter;
 
-    const heroCards = m.hasReward
-      ? [
-          ['手均损失', fmt(m.meanLossPt, 3, 'pt'), `${m.n} 手平均`],
-          ['总损失', fmt(m.totalLossPt, 2, 'pt'), `恶手占 ${fmt(m.badLossPt, 2, 'pt')}`],
-          ['严重失误', `${m.ge06Count} 手`, `致命占 ${m.tiers.critical.count} 手`, m.ge06Count > 0 ? ' mev-neg' : ''],
-        ]
-      : [
-          ['概率相似度评分', fmt(m.simScore, 1), '仅策略模型'],
-          ['首选一致率', fmt(m.top1Rate, 1, '%'), `${m.top1Count}/${m.n}`],
-          ['恶手率', fmt(m.miaiBadRate, 1, '%'), `${m.miaiBadCount} 手`, m.miaiBadCount > 0 ? ' mev-neg' : ''],
-        ];
+    const heroCards = [
+      ['手均损失', fmt(m.meanLossPt, 3, 'pt'), `${m.n} 手平均`],
+      ['总损失', fmt(m.totalLossPt, 2, 'pt'), `恶手占 ${fmt(m.badLossPt, 2, 'pt')}`],
+      ['严重失误', `${m.ge06Count} 手`, `致命占 ${m.tiers.critical.count} 手`, m.ge06Count > 0 ? ' mev-neg' : ''],
+    ];
 
-    const tiersHtml = m.hasReward
-      ? `<div class="mev-tiers">${TIER_CARDS.map(
-          ([k, label, cls]) =>
-            `<div class="mev-tier${cls}"><div class="mev-tier-name">${label}</div><div class="mev-tier-num">${m.tiers[k].count}</div><div class="mev-tier-pt">${fmt(m.tiers[k].loss, 1)}pt</div></div>`
-        ).join('')}</div>`
-      : '';
+    const tiersHtml = `<div class="mev-tiers">${TIER_CARDS.map(
+      ([k, label, cls]) =>
+        `<div class="mev-tier${cls}"><div class="mev-tier-name">${label}</div><div class="mev-tier-num">${m.tiers[k].count}</div><div class="mev-tier-pt">${fmt(m.tiers[k].loss, 1)}pt</div></div>`
+    ).join('')}</div>`;
 
     const filteredMistakes = m.mistakes.filter((item) => {
-      if (!m.hasReward) return activeFilter === 'bad' ? item.bad : true;
       if (activeFilter === 'ge06') return item.lossPt >= LOSS_THRESHOLDS.blunder;
       if (activeFilter === 'ge03') return item.lossPt >= LOSS_THRESHOLDS.mistake;
       if (activeFilter === 'bad') return item.bad;
@@ -3469,21 +3492,13 @@
               : isVisited
                 ? '<span class="mev-tag visited">已看</span>'
                 : '';
-            const lossTone = m.hasReward
-              ? item.tier === 'critical' || item.tier === 'blunder'
+            const lossTone =
+              item.tier === 'critical' || item.tier === 'blunder'
                 ? ' mev-neg'
                 : item.tier === 'mistake'
                   ? ' mev-warn'
-                  : ''
-              : item.bad
-                ? ' mev-neg'
-                : '';
-            const lossText = m.hasReward
-              ? item.lossPt < 0.005 ? '0.00pt' : `-${item.lossPt.toFixed(2)}pt`
-              : (() => {
-                  const diff = Math.max(0, (item.bestP - item.playedP) * 100);
-                  return diff < 0.5 ? '0%' : `-${diff.toFixed(0)}%`;
-                })();
+                  : '';
+            const lossText = item.lossPt < 0.005 ? '0.00pt' : `-${item.lossPt.toFixed(2)}pt`;
             return `
               <a class="mev-item${itemCls}" href="${esc(`${targetPath}?at=${item.step}`)}" data-jump-step="${item.step}" data-jump-at="${item.at}" title="跳转至第 ${item.step} 步">
                 <div class="mev-item-main">
@@ -3500,12 +3515,8 @@
       : `<div class="mev-foot" style="text-align:center;padding:12px 0;">当前筛选条件下无记录。</div>`;
 
     const filterItems = [
-      ...(m.hasReward
-        ? [
-            { value: 'ge03', label: `≥0.3pt (${m.ge03Count})`, active: activeFilter === 'ge03' },
-            { value: 'ge06', label: `≥0.6pt (${m.ge06Count})`, active: activeFilter === 'ge06' },
-          ]
-        : []),
+      { value: 'ge03', label: `≥0.3pt (${m.ge03Count})`, active: activeFilter === 'ge03' },
+      { value: 'ge06', label: `≥0.6pt (${m.ge06Count})`, active: activeFilter === 'ge06' },
       { value: 'bad', label: `恶手 (${m.miaiBadCount})`, active: activeFilter === 'bad' },
       { value: 'all', label: '全部差异', active: activeFilter === 'all' },
     ];
@@ -3587,7 +3598,7 @@
     const activeGroup = matchedKey ? groupsMap.get(matchedKey) : groups[0] || null;
     if (activeGroup && activeGroup.label) state.lastHistoryBot = activeGroup.label;
 
-    if (state.timeRange === 'custom') ensureCustomDateDefaults();
+    if (activePlayer && state.timeRange === 'custom') ensureCustomDateDefaults();
 
     const groupItems = activeGroup ? activeGroup.items : [];
     const bounds = buildTimeBounds(state.timeRange, state.dateStart, state.dateEnd);
@@ -3596,12 +3607,10 @@
     let count = 0, totalDecisions = 0, totalLossPt = 0, totalNormLossPt = 0;
     let ge03Games = 0, ge03Decisions = 0, totalGe03 = 0;
     for (const x of list) {
-      const rawMean = numOrNull(x.meanLossPt);
-      const rawTotal = numOrNull(x.totalLossPt);
-      if (rawMean === null && rawTotal === null) continue;
+      const gameLoss = numOrNull(x.totalLossPt);
+      if (gameLoss === null) continue;
       count += 1;
       const nVal = numOrNull(x.n, 1) || 0;
-      const gameLoss = rawTotal !== null ? rawTotal : (rawMean || 0) * nVal;
       const span = posNum(x.ptSpan) || BASE_PT_SPAN;
       totalDecisions += nVal;
       totalLossPt += gameLoss;
@@ -3640,13 +3649,15 @@
       activeGroup ? activeGroup.key : null
     );
 
-    const timeSelectHtml = renderSelect({
-      key: 'timerange',
-      cls: `mev-nav-select${state.timeRange !== 'all' ? ' is-filtered' : ''}`,
-      ariaLabel: '时间段筛选',
-      options: Object.entries(TIME_RANGE_LABELS).map(([value, label]) => ({ value, label })),
-      selectedValue: state.timeRange,
-    });
+    const timeSelectHtml = activePlayer
+      ? renderSelect({
+          key: 'timerange',
+          cls: `mev-nav-select${state.timeRange !== 'all' ? ' is-filtered' : ''}`,
+          ariaLabel: '时间段筛选',
+          options: Object.entries(TIME_RANGE_LABELS).map(([value, label]) => ({ value, label })),
+          selectedValue: state.timeRange,
+        })
+      : '';
 
     const formatSwitchHtml =
       fourGamesCount > 0 && threeGamesCount > 0
@@ -3661,7 +3672,7 @@
         : '';
 
     const customDateHtml =
-      state.timeRange === 'custom'
+      activePlayer && state.timeRange === 'custom'
         ? `<div class="mev-date-row"><input type="date" class="mev-date-input" data-date-start value="${esc(state.dateStart)}" aria-label="开始日期" /><span class="mev-date-sep">—</span><input type="date" class="mev-date-input" data-date-end value="${esc(state.dateEnd)}" aria-label="结束日期" /></div>`
         : '';
 
@@ -3687,13 +3698,8 @@
                 ? `${dt.getMonth() + 1}/${dt.getDate()} ${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`
                 : '—';
             const nVal = numOrNull(x.n, 1);
-            const rawMean = numOrNull(x.meanLossPt);
-            const rawTotal = numOrNull(x.totalLossPt);
-            const rowMean = rawMean !== null ? rawMean : rawTotal !== null && nVal ? rawTotal / nVal : null;
-            const rowTotal = rawTotal !== null ? rawTotal : rawMean !== null && nVal ? rawMean * nVal : null;
-            const hasSim = numOrNull(x.simScore) !== null;
-            const rightMain = rowMean !== null ? fmt(rowMean, 3, 'pt') : hasSim ? fmt(x.simScore, 1) : '—';
-            const rightSub = rowMean !== null ? `总 ${fmt(rowTotal, 1, 'pt')}` : hasSim ? '仅策略' : '—';
+            const rowMean = numOrNull(x.meanLossPt);
+            const rowTotal = numOrNull(x.totalLossPt);
             const g3 = numOrNull(x.ge03Count);
             const g6 = numOrNull(x.ge06Count);
             return `
@@ -3703,7 +3709,7 @@
                   <div class="mev-meta-row" style="margin-top:3px;"><span>${nVal !== null ? `${Math.round(nVal)}手` : '—'}</span><span>失误 ${g3 !== null ? Math.round(g3) : '—'}</span><span>严重 ${g6 !== null ? Math.round(g6) : '—'}</span></div>
                 </a>
                 <div class="mev-item-right" style="display:flex;align-items:center;gap:6px;">
-                  <div><div class="mev-loss-val">${rightMain}</div><div class="mev-loss-sub">${rightSub}</div></div>
+                  <div><div class="mev-loss-val">${fmt(rowMean, 3, 'pt')}</div><div class="mev-loss-sub">${rowTotal !== null ? `总 ${fmt(rowTotal, 1, 'pt')}` : '—'}</div></div>
                   <button type="button" class="mev-del" data-del="${esc(x.id)}" title="删除记录">✕</button>
                 </div>
               </div>`;
@@ -3716,14 +3722,16 @@
       modelSelectHtml,
       timeSelectHtml,
       playerGamesCount,
-      quizEntryHtml: `<button type="button" class="mev-model-tag" data-action="open-quiz" data-player="${esc(activePlayer || 'all')}" data-format="${activeFormat}">何切</button>`,
+      quizEntryHtml: activePlayer
+        ? `<button type="button" class="mev-model-tag" data-action="open-quiz" data-player="${esc(activePlayer)}" data-format="${activeFormat}">何切</button>`
+        : '',
       bodyHtml: `
         ${formatSwitchHtml}
         ${customDateHtml}
         ${summaryHtml}
         <div class="mev-section-row">
           <span class="mev-section-left"><span class="mev-section-title">复盘记录</span><span class="mev-sub">共 ${list.length} 局</span></span>
-          <span class="mev-actions"><button type="button" class="mev-link-btn" data-action="export-history">备份</button><button type="button" class="mev-link-btn" data-action="import-history">恢复</button></span>
+          <span class="mev-actions">${activePlayer ? `<button type="button" class="mev-link-btn" data-action="export-history" data-player="${esc(activePlayer)}" title="备份 ${esc(activePlayer)} 的记录与题库">备份</button>` : ''}<button type="button" class="mev-link-btn" data-action="import-history">恢复</button></span>
         </div>
         ${rowsHtml}
       `,
@@ -3812,9 +3820,7 @@
       const allM = getMetrics(entry, 'all');
       if (!state.panelOpen) {
         const lossVal = numOrNull(allM.meanLossPt);
-        const metric = allM.hasReward
-          ? lossVal === null ? '' : lossVal < 0.0005 ? '0.000pt' : `-${lossVal.toFixed(3)}pt`
-          : fmt(allM.simScore, 1);
+        const metric = lossVal === null ? '' : lossVal < 0.0005 ? '0.000pt' : `-${lossVal.toFixed(3)}pt`;
         return renderFab('ready', metric ? `复盘分析 ${metric}` : '复盘分析', 'toggle', () => {
           state.panelOpen = true;
           renderUI({ restoreScroll: true });
